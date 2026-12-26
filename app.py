@@ -1,114 +1,89 @@
 import csv
+import hashlib
 import json
 import os
-from html import escape
 from pathlib import Path
 
 import requests
 import streamlit as st
+from streamlit.components.v1 import declare_component
 
 from agents import MODEL, load_csv, turn
 
-
-examples = Path(__file__).parent / "examples"
-st.set_page_config(page_title="Поиск по обращениям", page_icon="💬", layout="centered")
-st.html("""
-<style>
-.block-container {padding-top: 3.6rem; padding-bottom: 5rem}
-.question {font-size: 1.24rem; font-weight: 650; line-height: 1.4; margin: 0 0 .4rem}
-.source {border: 1px solid #87999050; border-radius: 12px; margin: .4rem 0; padding: .65rem .9rem}
-.source summary {cursor: pointer; font-weight: 520}
-.source span {background: #deeee9; color: #155747; font-size: .79rem; border-radius: 6px;
-              padding: .18rem .42rem; margin-right: .55rem; font-weight: 600}
-.source p {margin: .7rem 0 .15rem; line-height: 1.45}
-</style>
-""")
-
-
-def clear():
-    st.session_state.memory = {}
-    st.session_state.history = []
+ROOT = Path(__file__).parent
+EXAMPLES = ROOT / "examples"
+st.set_page_config(page_title="Обращения клиентов", layout="wide", initial_sidebar_state="collapsed")
+st.html("""<style>
+header[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecoration"],
+[data-testid="stStatusWidget"], [data-testid="stElementContainer"]:has(> .stHtml) {display:none!important}
+.block-container {max-width:none!important; padding:0!important}
+[data-testid="stVerticalBlock"] {gap:0!important}
+[data-testid="stAppViewContainer"],body {background:#f6f8fa}
+iframe {display:block}
+</style>""")
+dashboard = declare_component("appeals", path=str(ROOT / "view"))
+state = st.session_state
 
 
-def show(entry):
-    st.html(f'<div class="question">{escape(entry["question"])}</div>')
-    st.write(entry["answer"])
-    packet = entry["search"]
-    if "hits" not in packet:
-        return
-    cards = []
-    for item in entry["matches"]:
-        key, quote, title = (escape(item[k]) for k in ("id", "quote", "title"))
-        text = escape(packet["hits"][item["id"]])
-        excerpt = text.replace(quote, f"<strong>{quote}</strong>", 1) if quote != text else text
-        cards.append(f'<details class="source"><summary><span>{key}</span>{title}</summary>'
-                     f'<p>{excerpt}</p></details>')
-    if cards:
-        st.html("".join(cards))
-    with st.expander("Как получился ответ"):
-        st.text("Слова для поиска: " + (", ".join(packet["terms"]) or "без фильтра"))
-        st.text("Агент поиска → аналитик\n" + packet["message"])
-        st.text("Найдены: " + ", ".join(packet["hits"]))
-        st.text("Аналитик оставил: " + (", ".join(m["id"] for m in entry["matches"]) or "ни одного"))
+def example(name):
+    return json.loads((EXAMPLES / name).read_text(encoding="utf-8"))
 
 
-if "memory" not in st.session_state:
-    clear()
-
-with st.sidebar:
-    st.header("Обращения")
-    mode = st.radio("Режим", ("Пример диалога", "Новый поиск"), on_change=clear)
-    demo = mode == "Пример диалога"
-    st.divider()
+def load_data(data, name):
+    rows = load_csv(data)
+    sample = (EXAMPLES / "appeals.csv").read_bytes()
+    demo = rows == load_csv(sample)
+    chart = example("map.json") if demo else None
+    if chart and hashlib.sha256(sample.replace(b"\r\n", b"\n")).hexdigest() != chart["source"]:
+        raise ValueError("Файл примера изменился. Пересчитайте карту командой python topics.py.")
     if demo:
-        st.subheader("MInDS-14")
-        st.write("40 обращений на русском языке")
-        st.caption("Сохранённый диалог. Ключ и подключение к сети не нужны.")
-    else:
-        upload = st.file_uploader("Загрузить CSV", type="csv", on_change=clear,
-                                  help="В первой строке id,text. Кодировка UTF-8.")
-        data = upload.getvalue() if upload else (examples / "appeals.csv").read_bytes()
-        try:
-            rows = load_csv(data)
-        except (csv.Error, UnicodeError):
-            st.error("Не удалось прочитать CSV. Проверьте формат и кодировку UTF-8.")
-            st.stop()
-        except ValueError as error:
-            st.error(str(error))
-            st.stop()
-        st.caption(f"{upload.name if upload else 'MInDS-14'} · Записей в файле: {len(rows)}")
-        key = os.getenv("OPENROUTER_API_KEY") or st.text_input("Ключ OpenRouter", type="password")
-        st.caption("Вопросы и найденные тексты уходят в OpenRouter. Используйте открытые или обезличенные данные.")
-        st.button("Очистить диалог", on_click=clear, use_container_width=True)
-    st.divider()
-    st.caption(MODEL)
-    st.download_button("Скачать пример CSV", (examples / "appeals.csv").read_bytes(),
-                       file_name="appeals.csv", mime="text/csv", use_container_width=True)
+        descriptions = example("topics.json")
+        for topic in chart["topics"]:
+            meta = descriptions[topic.pop("anchor")]
+            topic["title"], topic["summary"], topic["quotes"] = meta
+            topic["samples"] = list(topic["quotes"])
+    state.update(rows=rows, name=name, demo=demo, chart=chart, memory={}, history=[])
 
-st.title("Поиск по обращениям")
-st.caption("Нажмите на заголовок жалобы, чтобы прочитать исходный текст.")
-if demo:
-    history = json.loads((examples / "session.json").read_text(encoding="utf-8"))["turns"]
-else:
-    history = st.session_state.history
-    if not key:
-        st.info("Укажите ключ OpenRouter на боковой панели.")
-    if not history:
-        st.write("Например, спросите «На что жалуются пользователи приложения?»")
-    question = st.chat_input("Вопрос по обращениям", disabled=not key, max_chars=500)
-    if question and question.strip():
-        with st.spinner("Ищу обращения и сверяю цитаты…"):
-            try:
-                history.append(turn(question.strip(), rows, st.session_state.memory, key.strip()))
-            except requests.HTTPError as error:
-                st.error(f"OpenRouter вернул HTTP {error.response.status_code}. Проверьте ключ и лимиты.")
-            except requests.RequestException:
-                st.error("Нет ответа от OpenRouter. Попробуйте ещё раз.")
-            except (KeyError, TypeError, AttributeError, IndexError, json.JSONDecodeError):
-                st.error("Не удалось разобрать ответ модели. Повторите запрос.")
-            except ValueError as error:
-                st.error(str(error))
 
-for entry in history:
-    st.divider()
-    show(entry)
+def handle(event):
+    action = event["action"]
+    if action == "upload":
+        load_data(event["csv"].encode("utf-8"), event["name"])
+    elif action == "demo":
+        load_data((EXAMPLES / "appeals.csv").read_bytes(), "MInDS-14")
+    elif action == "map":
+        from topics import build
+        state.chart = build(state.rows)
+    elif action == "clear":
+        state.history, state.memory = [], {}
+    elif action == "ask":
+        key = os.getenv("OPENROUTER_API_KEY") or event.get("key", "").strip()
+        if not key:
+            raise ValueError("Укажите ключ OpenRouter.")
+        state.history.append(turn(event["question"], state.rows, state.memory, key))
+
+
+if "rows" not in state:
+    handle({"action": "demo"})
+    state.last, state.error = "", ""
+
+event = dashboard(rows=state.rows, name=state.name, demo=state.demo, chart=state.chart,
+                  example=example("session.json")["turns"] if state.demo else [],
+                  history=state.history, model=MODEL, hasKey=bool(os.getenv("OPENROUTER_API_KEY")),
+                  sample=(EXAMPLES / "appeals.csv").read_text(encoding="utf-8-sig"),
+                  last=state.last, error=state.error, key="dashboard", default=None)
+if event and event["id"] != state.last:
+    state.last, state.error = event["id"], ""
+    try:
+        handle(event)
+    except requests.HTTPError as error:
+        state.error = f"Сервис вернул HTTP {error.response.status_code}. Проверьте доступ и лимиты."
+    except ImportError:
+        state.error = "Для расчёта карты установите зависимости из requirements.txt."
+    except (requests.RequestException, OSError):
+        state.error = "Не удалось подключиться к сервису. Проверьте соединение и повторите запрос."
+    except (KeyError, TypeError, AttributeError, IndexError, json.JSONDecodeError):
+        state.error = "Не удалось разобрать ответ модели. Попробуйте ещё раз."
+    except (ValueError, csv.Error) as error:
+        state.error = str(error)
+    st.rerun()
